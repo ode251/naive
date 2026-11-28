@@ -1,0 +1,678 @@
+Подготовил установщик под **чистый Debian 13 (amd64/arm64)**. Он соберёт именно NaiveProxy-совместимую версию Caddy, а не обычный Caddy с базовым forward proxy.
+
+Будем использовать связку:
+
+- Caddy — HTTPS-сервер.
+- `klzgrad/forwardproxy@naive` — серверная реализация NaiveProxy.
+- Let's Encrypt — автоматические TLS-сертификаты.
+- systemd — автоматический запуск после перезагрузки.
+- Три независимые пары логин/пароль.
+
+Это соответствует рекомендуемой схеме из документации NaiveProxy.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://github.com\&sz=32)
+
+GitHub+1
+
+
+
+## **1. Что потребуется перед установкой**
+
+На стороне DNS создай запись:
+
+| Тип | Имя   | Значение        |
+| --- | ----- | --------------- |
+| A   | proxy | IPv4 твоего VPS |
+
+Например:
+
+```
+proxy.example.com → IP-адрес VPS
+```
+
+Если у домена есть AAAA-запись, она тоже должна указывать на работающий IPv6 этого VPS. Если IPv6 не используется, удали AAAA.
+
+Не включай проксирование Cloudflare (оранжевое облако): для первоначальной установки нужна DNS-only запись.
+
+Открой на VPS и в панели провайдера:
+
+- TCP 80
+- TCP 443
+
+SSH-порт оставь открытым.
+
+## **2. Готовый установщик**
+
+Подключись к чистому Debian 13 от имени root.
+
+Создай файл:
+
+```
+nano /root/install-naive.sh
+```
+
+Вставь весь следующий скрипт.
+
+```
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ============================================================
+# Caddy + NaiveProxy installer
+# Debian 13 | klzgrad/forwardproxy@naive
+# Creates 3 users, client configs, website and custom 404.
+# ============================================================
+
+trap 'echo "ERROR: installation failed at line $LINENO"; exit 1' ERR
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Run this script as root."
+    exit 1
+fi
+
+if [[ ! -f /etc/debian_version ]] ||
+   ! grep -q '^13' /etc/debian_version; then
+    echo "This installer supports Debian 13 only."
+    exit 1
+fi
+
+ARCH="$(dpkg --print-architecture)"
+
+case "$ARCH" in
+    amd64) GOARCH="amd64" ;;
+    arm64) GOARCH="arm64" ;;
+    *)
+        echo "Unsupported architecture: $ARCH"
+        exit 1
+        ;;
+esac
+
+echo
+echo "=========================================="
+echo "       CADDY + NAIVEPROXY INSTALLER"
+echo "=========================================="
+echo
+
+read -rp "Enter your domain (example.com): " DOMAIN
+DOMAIN="$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | xargs)"
+
+if [[ ! "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+    echo "Invalid domain name."
+    exit 1
+fi
+
+echo
+echo "Domain: $DOMAIN"
+echo "Architecture: $ARCH"
+echo
+
+# ------------------------------------------------------------
+# Check ports
+# ------------------------------------------------------------
+
+if command -v ss >/dev/null 2>&1; then
+    PORTS="$(ss -H -ltnp | awk '$4 ~ /:80$/ || $4 ~ /:443$/')"
+
+    if [[ -n "$PORTS" ]]; then
+        echo "Ports 80 or 443 are already occupied:"
+        echo "$PORTS"
+        echo "Stop the conflicting services first."
+        exit 1
+    fi
+fi
+
+# ------------------------------------------------------------
+# Dependencies
+# ------------------------------------------------------------
+
+echo "[1/9] Installing dependencies..."
+
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+
+apt-get install -y \
+    ca-certificates \
+    curl \
+    jq \
+    git \
+    build-essential \
+    tar \
+    gzip \
+    openssl \
+    bind9-dnsutils \
+    iproute2 \
+    xz-utils
+
+# ------------------------------------------------------------
+# DNS verification
+# ------------------------------------------------------------
+
+echo "[2/9] Checking DNS..."
+
+SERVER_IPV4="$(curl -4fsS --max-time 15 https://api.ipify.org)"
+
+if [[ -z "$SERVER_IPV4" ]]; then
+    echo "Cannot determine VPS IPv4."
+    exit 1
+fi
+
+DNS_A="$(dig +short A "$DOMAIN" | grep -E '^[0-9.]+$' || true)"
+
+if ! grep -Fxq "$SERVER_IPV4" <<< "$DNS_A"; then
+    echo "DNS A record does not point to this VPS."
+    echo "VPS IPv4: $SERVER_IPV4"
+    echo "Domain A records:"
+    echo "$DNS_A"
+    exit 1
+fi
+
+DNS_AAAA="$(dig +short AAAA "$DOMAIN" | grep ':' || true)"
+
+if [[ -n "$DNS_AAAA" ]]; then
+    SERVER_IPV6="$(curl -6fsS --max-time 15 https://api6.ipify.org || true)"
+
+    if [[ -z "$SERVER_IPV6" ]] ||
+       ! grep -Fxq "$SERVER_IPV6" <<< "$DNS_AAAA"; then
+        echo "ERROR: AAAA record does not match working VPS IPv6."
+        echo "Remove the incorrect AAAA record and try again."
+        exit 1
+    fi
+fi
+
+echo "DNS verification successful."
+
+# ------------------------------------------------------------
+# Install latest stable Go
+# ------------------------------------------------------------
+
+echo "[3/9] Installing Go..."
+
+GO_JSON="$(curl -fsSL https://go.dev/dl/?mode=json)"
+
+GO_INFO="$(jq -r --arg arch "$GOARCH" '
+    .[]
+    | select(.stable == true)
+    | .files[]
+    | select(
+        .os == "linux"
+        and .arch == $arch
+        and .kind == "archive"
+    )
+    | [.filename, .sha256]
+    | @tsv
+' <<< "$GO_JSON" | head -n1)"
+
+if [[ -z "$GO_INFO" ]]; then
+    echo "Cannot find a stable Go archive."
+    exit 1
+fi
+
+GO_FILE="$(cut -f1 <<< "$GO_INFO")"
+GO_SHA="$(cut -f2 <<< "$GO_INFO")"
+
+curl -fsSL "https://go.dev/dl/$GO_FILE" \
+    -o "/tmp/$GO_FILE"
+
+echo "$GO_SHA  /tmp/$GO_FILE" | sha256sum -c -
+
+rm -rf /usr/local/go
+
+tar -C /usr/local -xzf "/tmp/$GO_FILE"
+rm -f "/tmp/$GO_FILE"
+
+export PATH="/usr/local/go/bin:/usr/local/bin:$PATH"
+export GOTOOLCHAIN=auto
+
+go version
+
+# ------------------------------------------------------------
+# Build Caddy with NaiveProxy plugin
+# ------------------------------------------------------------
+
+echo "[4/9] Building Caddy with NaiveProxy..."
+
+go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+
+export PATH="$(go env GOPATH)/bin:$PATH"
+
+xcaddy build \
+    --with github.com/caddyserver/forwardproxy=github.com/klzgrad/forwardproxy@naive \
+    --output /usr/local/bin/caddy
+
+chmod 755 /usr/local/bin/caddy
+
+/usr/local/bin/caddy version
+
+if ! /usr/local/bin/caddy list-modules |
+    grep -q 'http.handlers.forward_proxy'; then
+    echo "ERROR: forward_proxy module is missing."
+    exit 1
+fi
+
+# ------------------------------------------------------------
+# Create Caddy service user
+# ------------------------------------------------------------
+
+echo "[5/9] Preparing systemd service..."
+
+if ! getent group caddy >/dev/null; then
+    groupadd --system caddy
+fi
+
+if ! id caddy >/dev/null 2>&1; then
+    useradd \
+        --system \
+        --gid caddy \
+        --home-dir /var/lib/caddy \
+        --create-home \
+        --shell /usr/sbin/nologin \
+        caddy
+fi
+
+mkdir -p \
+    /etc/caddy \
+    /var/lib/caddy \
+    /var/www/html \
+    /root/naiveproxy-users
+
+chown -R caddy:caddy /var/lib/caddy
+
+chmod 750 /etc/caddy
+chmod 755 /var/www /var/www/html
+
+# ------------------------------------------------------------
+# Generate 3 independent accounts
+# ------------------------------------------------------------
+
+echo "[6/9] Generating three users..."
+
+CREDENTIALS="/root/naiveproxy-credentials.txt"
+
+umask 077
+
+: > "$CREDENTIALS"
+
+declare -a USERS=("user1" "user2" "user3")
+
+for USERNAME in "${USERS[@]}"; do
+
+    PASSWORD="$(openssl rand -hex 16)"
+
+    echo "$USERNAME $PASSWORD" >> "$CREDENTIALS"
+
+    # Individual client configuration
+    case "$USERNAME" in
+        user1) LOCAL_PORT=1081 ;;
+        user2) LOCAL_PORT=1082 ;;
+        user3) LOCAL_PORT=1083 ;;
+    esac
+
+    jq -n \
+        --arg listen "socks://127.0.0.1:$LOCAL_PORT" \
+        --arg proxy "https://$USERNAME:$PASSWORD@$DOMAIN" \
+        '{listen: $listen, proxy: $proxy}' \
+        > "/root/naiveproxy-users/$USERNAME.json"
+
+    chmod 600 "/root/naiveproxy-users/$USERNAME.json"
+
+    echo "$USERNAME: generated"
+done
+
+chmod 600 "$CREDENTIALS"
+
+# ------------------------------------------------------------
+# Website
+# ------------------------------------------------------------
+
+echo "[7/9] Creating website..."
+
+cat > /var/www/html/index.html <<EOF
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Welcome</title>
+<style>
+body {
+    margin: 0;
+    background: #101827;
+    color: #e8edf5;
+    font-family: Arial, sans-serif;
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+}
+main {
+    text-align: center;
+    padding: 40px;
+}
+h1 { font-size: 32px; }
+p { color: #9daec4; }
+</style>
+</head>
+<body>
+<main>
+<h1>Welcome</h1>
+<p>It works.</p>
+</main>
+</body>
+</html>
+EOF
+
+cat > /var/www/html/robots.txt <<'EOF'
+User-agent: *
+Disallow: /
+EOF
+
+cat > /var/www/html/404.html <<'EOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>404 - Not Found</title>
+<style>
+body {
+    margin: 0;
+    background: #101827;
+    color: #e8edf5;
+    font-family: Arial, sans-serif;
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+    text-align: center;
+}
+h1 { font-size: 80px; margin: 0; }
+p { color: #9daec4; }
+a { color: #70b7ff; }
+</style>
+</head>
+<body>
+<main>
+<h1>404</h1>
+<p>The requested page was not found.</p>
+<a href="/">Home</a>
+</main>
+</body>
+</html>
+EOF
+
+chown -R root:caddy /var/www/html
+find /var/www/html -type d -exec chmod 755 {} \;
+find /var/www/html -type f -exec chmod 644 {} \;
+
+# ------------------------------------------------------------
+# Caddyfile
+# ------------------------------------------------------------
+
+echo "[8/9] Configuring Caddy..."
+
+{
+    cat <<EOF
+{
+    order forward_proxy before file_server
+}
+
+:443, $DOMAIN {
+
+    encode zstd gzip
+
+    forward_proxy {
+EOF
+
+    for USERNAME in "${USERS[@]}"; do
+        PASSWORD="$(awk -v u="$USERNAME" '$1 == u {print $2}' "$CREDENTIALS")"
+        printf '        basic_auth %s %s\n' "$USERNAME" "$PASSWORD"
+    done
+
+    cat <<'EOF'
+        hide_ip
+        hide_via
+        probe_resistance
+    }
+
+    root * /var/www/html
+
+    file_server
+
+    handle_errors {
+        rewrite * /404.html
+        file_server
+    }
+}
+EOF
+} > /etc/caddy/Caddyfile
+
+chown root:caddy /etc/caddy/Caddyfile
+chmod 640 /etc/caddy/Caddyfile
+
+# ------------------------------------------------------------
+# systemd service
+# ------------------------------------------------------------
+
+cat > /etc/systemd/system/caddy.service <<'EOF'
+[Unit]
+Description=Caddy with NaiveProxy
+Documentation=https://github.com/klzgrad/naiveproxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=caddy
+Group=caddy
+
+Environment=HOME=/var/lib/caddy
+Environment=XDG_DATA_HOME=/var/lib/caddy/.local/share
+Environment=XDG_CONFIG_HOME=/var/lib/caddy/.config
+
+ExecStart=/usr/local/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --force
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=5s
+
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+
+# Validate configuration before starting
+/usr/local/bin/caddy validate \
+    --config /etc/caddy/Caddyfile \
+    --adapter caddyfile
+
+# ------------------------------------------------------------
+# Start service
+# ------------------------------------------------------------
+
+echo "[9/9] Starting Caddy..."
+
+systemctl enable --now caddy
+
+if ! systemctl is-active --quiet caddy; then
+    journalctl -u caddy -n 50 --no-pager
+    exit 1
+fi
+
+# ------------------------------------------------------------
+# Wait for certificate and HTTPS
+# ------------------------------------------------------------
+
+echo
+echo "Waiting for HTTPS certificate..."
+
+HTTPS_OK=0
+
+for i in $(seq 1 60); do
+    if curl -fsS \
+        --connect-timeout 3 \
+        --max-time 5 \
+        --resolve "$DOMAIN:443:127.0.0.1" \
+        "https://$DOMAIN/" >/dev/null 2>&1; then
+
+        HTTPS_OK=1
+        break
+    fi
+
+    sleep 3
+done
+
+# ------------------------------------------------------------
+# Final report
+# ------------------------------------------------------------
+
+echo
+echo "=========================================="
+echo "       INSTALLATION FINISHED"
+echo "=========================================="
+echo
+
+if [[ "$HTTPS_OK" -eq 1 ]]; then
+    echo "HTTPS certificate: OK"
+else
+    echo "HTTPS certificate: NOT YET VERIFIED"
+    echo "Check DNS, ports 80/443 and Caddy logs."
+fi
+
+echo
+echo "Domain: $DOMAIN"
+echo "Caddy service: $(systemctl is-active caddy)"
+echo
+echo "USER CREDENTIALS:"
+cat "$CREDENTIALS"
+
+echo
+echo "CLIENT CONFIGURATION FILES:"
+ls -l /root/naiveproxy-users/
+
+echo
+echo "IMPORT LINKS:"
+for USERNAME in "${USERS[@]}"; do
+    PASSWORD="$(awk -v u="$USERNAME" '$1 == u {print $2}' "$CREDENTIALS")"
+    echo "naive+https://$USERNAME:$PASSWORD@$DOMAIN"
+done
+
+echo
+echo "Files:"
+echo "$CREDENTIALS"
+echo "/root/naiveproxy-users/"
+echo "/etc/caddy/Caddyfile"
+echo "/var/www/html/"
+
+echo
+echo "Useful commands:"
+echo "systemctl status caddy"
+echo "journalctl -u caddy -f"
+echo "systemctl reload caddy"
+
+echo
+echo "Installation completed."
+
+```
+
+## **3. Запуск**
+
+Сохрани файл и выполни:
+
+```
+chmod +x /root/install-naive.sh
+bash /root/install-naive.sh
+```
+
+Установщик попросит домен:
+
+```
+Enter your domain (example.com):
+```
+
+Введи, например:
+
+```
+proxy.example.com
+```
+
+Далее установка будет автоматической. Сборка Caddy из исходников может занять несколько минут.
+
+## **4. Где будут находиться файлы**
+
+После установки:
+
+| Файл                                | Назначение                    |
+| ----------------------------------- | ----------------------------- |
+| `/etc/caddy/Caddyfile`              | Конфигурация сервера          |
+| `/root/naiveproxy-credentials.txt`  | Все три логина и пароля       |
+| `/root/naiveproxy-users/user1.json` | Конфигурация первого клиента  |
+| `/root/naiveproxy-users/user2.json` | Конфигурация второго клиента  |
+| `/root/naiveproxy-users/user3.json` | Конфигурация третьего клиента |
+| `/var/www/html/robots.txt`          | Robots                        |
+| `/var/www/html/404.html`            | Страница ошибки 404           |
+| `/var/www/html/index.html`          | Главная страница              |
+
+Пароли будут случайными, по 32 шестнадцатеричных символа. Файлы с учётными данными будут доступны только root.
+
+## **5. Проверка после установки**
+
+Выполни:
+
+```
+systemctl status caddy
+```
+
+Проверка конфигурации:
+
+```
+caddy validate --config /etc/caddy/Caddyfile
+```
+
+Проверка сайта:
+
+```
+curl -I https://ТВОЙ-ДОМЕН/
+```
+
+Проверка страницы 404:
+
+```
+curl -I https://ТВОЙ-ДОМЕН/nonexistent-page
+```
+
+Просмотр журнала:
+
+```
+journalctl -u caddy -f
+```
+
+## **6. Важные замечания**
+
+- Скрипт не включает UFW автоматически, чтобы случайно не потерять SSH-доступ. Если UFW уже активен, разреши TCP 80 и 443.
+- Для проверки сертификата нужны доступные извне порты 80 и 443.
+- `hide_ip` и `hide_via` убирают определённые прокси-заголовки, но не делают соединение невидимым.
+- Три пользователя имеют независимые пароли, но используют один сервер и один домен.
+- JSON-файлы предназначены для клиента NaiveProxy. Поддержка ссылок импорта зависит от приложения.
+
+**Официальные материалы:**
+
+- [NaiveProxy — серверная и клиентская настройка](https://github.com/klzgrad/naiveproxy?utm_source=chatgpt.com).
+- [Пример сборки Caddy с Naive-модулем](https://github.com/klzgrad/naiveproxy/blob/master/README.md?plain=1\&utm_source=chatgpt.com).
+- [Официальная документация Caddy](https://caddyserver.com/docs/install?utm_source=chatgpt.com).
+
+После установки рекомендую следующим этапом сделать отдельную настройку ограничения доступа: защитить сервер от перебора паролей, ограничить число одновременных соединений и настроить автоматическое обновление Caddy и его NaiveProxy-модуля. Сейчас автоматическое обновление сертификатов уже предусмотрено самим Caddy.
